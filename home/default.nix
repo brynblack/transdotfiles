@@ -20,7 +20,7 @@
   ];
 
   home = {
-    stateVersion = "26.05";
+    stateVersion = "26.11";
     preferXdgDirectories = true;
     sessionVariables.CLAUDE_CONFIG_DIR = "${config.xdg.configHome}/claude";
     pointerCursor = {
