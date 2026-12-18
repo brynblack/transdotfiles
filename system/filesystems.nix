@@ -24,6 +24,11 @@
     "/" = {
       device = "/dev/disk/by-uuid/8c4a536b-109e-471d-bbfe-2ff2ae3b9512";
       fsType = "ext4";
+      # This device only appears once the LUKS passphrase is entered in the
+      # initrd (see system/boot.nix). The password prompt itself never times
+      # out, but the job waiting on this device gives up after the default 90s
+      # and drops to emergency mode, so wait for it indefinitely.
+      options = [ "x-systemd.device-timeout=infinity" ];
     };
     "/boot" = {
       device = "/dev/disk/by-uuid/C63C-E1AC";
