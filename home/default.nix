@@ -11,6 +11,7 @@
     ./gpg.nix
     ./hyprland
     ./kitty.nix
+    ./local-ai.nix
     ./mangohud.nix
     ./nixvim
     ./noctalia
