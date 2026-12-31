@@ -1,9 +1,10 @@
 # Local coding agent: OpenCode talking to llama.cpp on this machine only.
 #
-#   systemctl --user start llama-server   # load the model (~15 GB of VRAM)
-#   opencode                              # in a Git project: isolated, no prompts
-#   opencode-host                         # not isolated: asks first, full network
-#   systemctl --user stop llama-server    # free the VRAM, e.g. before gaming
+#   opencode                              # unsandboxed, auto mode: no prompts
+# The opencode wrapper starts llama-server and waits for it to become
+# healthy, then stops it when the last opencode exits, so the model only
+# holds VRAM while opencode is open. Stop it by hand if it is stuck:
+#   systemctl --user stop llama-server
 #
 # The weights are not managed by Nix. All three files come from
 # https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF
@@ -37,139 +38,88 @@ let
     doCheck = false;
   });
 
-  # Set in a wrapper since UWSM doesn't source home-manager's session variables.
-  opencode = pkgs.symlinkJoin {
-    name = "opencode-local";
-    paths = [ pkgs.opencode ];
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-    postBuild = ''
-      wrapProgram $out/bin/opencode \
-        --set OPENCODE_DISABLE_MODELS_FETCH 1 \
-        --set OPENCODE_DISABLE_FREE_MODELS 1 \
-        --set OPENCODE_DISABLE_AUTOUPDATE 1
-    '';
-  };
-
-  # The unsandboxed version, under its own name so that plain `opencode` is the
-  # sandbox. Also needed for `service`, `auth` and other management commands.
-  opencode-host = pkgs.writeShellScriptBin "opencode-host" ''
-    exec ${opencode}/bin/opencode "$@"
-  '';
-
-  # The only internet host the sandbox can reach, used by OpenCode's TinyFish search
-  searchHost = "agent.tinyfish.ai";
-  # Minimal HTTPS proxy, run outside the sandbox for each connection. The
-  # destination is fixed, whatever the client asks for.
-  searchProxy = pkgs.writeShellScript "opencode-search-proxy" ''
-    read -r method target _
-    while IFS= read -r line && [ -n "''${line%$'\r'}" ]; do :; done
-    if [ "$method $target" != "CONNECT ${searchHost}:443" ]; then
-      printf 'HTTP/1.1 403 Forbidden\r\n\r\n'
-      exit
-    fi
-    printf 'HTTP/1.1 200 Connection established\r\n\r\n'
-    exec ${pkgs.socat}/bin/socat - TCP:${searchHost}:443
-  '';
-
-  # OpenCode without permission prompts, boxed in with bubblewrap. It can write to
-  # the current Git project and its own state, and reach the llama-server port and
-  # the search host. There is no other network, and no access to the rest of $HOME,
-  # the Nix daemon, D-Bus or Wayland.
-  opencode-sandbox = pkgs.writeShellApplication {
+  # Wrapper around pkgs.opencode: set the env vars (UWSM doesn't source
+  # home-manager's session variables), start llama-server, and stop it
+  # when the last opencode exits. A plain wrapProgram --run could start
+  # the server but, since it execs opencode, could not stop it afterwards.
+  opencode = pkgs.writeShellApplication {
     name = "opencode";
-    runtimeInputs = with pkgs; [
-      bubblewrap
-      coreutils
-      git
-      socat
+    runtimeInputs = [
+      pkgs.systemd
+      pkgs.curl
+      pkgs.procps
+      pkgs.coreutils
     ];
+    runtimeEnv = {
+      OPENCODE_DISABLE_MODELS_FETCH = "1";
+      OPENCODE_DISABLE_FREE_MODELS = "1";
+      OPENCODE_DISABLE_AUTOUPDATE = "1";
+    };
     text = ''
-      die() { echo "opencode: $*" >&2; exit 1; }
+      real_opencode="${pkgs.opencode}/bin/opencode"
+      started_by_us=0
 
-      project=$(git rev-parse --show-toplevel 2>/dev/null) \
-        || die "not in a Git repository, run 'git init' and commit first, or use opencode-host"
-      project=$(realpath "$project")
-      home=$(realpath "$HOME")
-      [ -d "$project/.git" ] || die "Git worktrees and submodules are not supported, use opencode-host"
-      case "$home/" in "$project"/*) die "refusing to expose the home directory" ;; esac
+      # shellcheck disable=SC2329 # invoked via trap
+      cleanup() {
+        # Only stop the server this wrapper started, and only once no
+        # other opencode TUI remains: closing one of several open
+        # sessions must not pull the model out from the rest. Match by
+        # argv[0] (the real binary path), not by process name: the
+        # wrapper itself runs as bash with comm "opencode", the real
+        # binary's comm is ".opencode-wrapp", and the background
+        # "serve --service" daemon runs as ".opencode-wrapped" -- so a
+        # name match would either always or never fire. Anchoring to
+        # argv[0] catches only live TUI instances, daemon excluded.
+        if [[ $started_by_us -eq 1 ]]; then
+          others="$(pgrep -f "^''${real_opencode}( |$)" | grep -vx "$$" || true)"
+          if [[ -z $others ]]; then
+            systemctl --user stop llama-server || true
+          fi
+        fi
+      }
+      trap cleanup EXIT
 
-      state="''${XDG_DATA_HOME:-$HOME/.local/share}/opencode-sandbox"
-      # Theme and other interface settings, starting from the unsandboxed ones. Kept
-      # separate so that the agent cannot change what opencode-host loads.
-      config="''${XDG_CONFIG_HOME:-$HOME/.config}"
-      settings="$config/opencode-sandbox"
-      mkdir -p "$state" "$settings"
-      if [ ! -e "$settings/cli.json" ] && [ -e "$config/opencode/cli.json" ]; then
-        cp "$config/opencode/cli.json" "$settings/cli.json"
+      # --help/--version never talk to the server, so don't load the model.
+      if [[ $# -eq 1 && ( $1 == --help || $1 == -h || $1 == --version || $1 == -v ) ]]; then
+        exec "$real_opencode" "$@"
       fi
 
-      # The sandbox has no network of its own, so carry these two over sockets
-      run=$(mktemp -d)
-      socat "UNIX-LISTEN:$run/llama.sock,fork" TCP:127.0.0.1:${toString port} 2>/dev/null &
-      bridges=($!)
-      socat "UNIX-LISTEN:$run/search.sock,fork" EXEC:${searchProxy} 2>/dev/null &
-      bridges+=($!)
-      trap 'kill "''${bridges[@]}" 2>/dev/null || true; rm -rf "$run"' EXIT
-      while [ ! -S "$run/llama.sock" ] || [ ! -S "$run/search.sock" ]; do
-        kill -0 "''${bridges[@]}" 2>/dev/null || die "could not start the network bridges"
-        sleep 0.05
-      done
+      if systemctl --user is-active --quiet llama-server; then
+        started_by_us=0
+      elif systemctl --user start llama-server; then
+        started_by_us=1
+      else
+        echo "opencode: warning: could not start llama-server; requests will fail until it is running" >&2
+      fi
 
-      # Files that programs outside the sandbox may execute or trust. Existing ones
-      # are read-only, new ones are reported afterwards.
-      trusted=(.opencode opencode.json opencode.jsonc .envrc .claude .mcp.json .vscode)
-      protect=(--ro-bind "$project/.git" "$project/.git")
-      absent=()
-      for f in "''${trusted[@]}"; do
-        if [ -L "$project/$f" ]; then
-          die "$f is a symlink, which cannot be protected"
-        elif [ -e "$project/$f" ]; then
-          protect+=(--ro-bind "$project/$f" "$project/$f")
-        else
-          absent+=("$f")
+      # Wait for the model to load before handing over, so opencode's
+      # first request doesn't race the server. Warn and carry on if it
+      # never becomes healthy (e.g. a bad model path).
+      healthy=0
+      for _ in $(seq 1 180); do
+        if curl -fsS --max-time 2 "http://127.0.0.1:${toString port}/health" >/dev/null 2>&1; then
+          healthy=1
+          break
         fi
+        if ! systemctl --user is-active --quiet llama-server; then
+          break
+        fi
+        sleep 1
       done
+      if [[ $healthy -eq 0 ]]; then
+        echo "opencode: warning: llama-server did not become healthy within 180s" >&2
+      fi
 
+      # Run opencode in the foreground, but not via exec, so the EXIT
+      # trap above still runs afterwards to stop the server. Do NOT
+      # background it ("&" + wait): a non-interactive script starts
+      # async commands with SIGINT/SIGQUIT ignored, and a TUI that
+      # sees SIGINT ignored refuses to enter raw mode, so keypresses
+      # and mouse moves leak through as literal escape sequences.
+      # Foreground, opencode shares the terminal process group and
+      # gets Ctrl-C directly; this script then exits and cleans up.
       status=0
-      # shellcheck disable=SC2016
-      bwrap \
-        --unshare-all --die-with-parent --clearenv \
-        --cap-drop ALL \
-        --proc /proc --dev /dev --tmpfs /tmp \
-        --ro-bind /nix/store /nix/store \
-        --ro-bind /run/current-system /run/current-system \
-        --ro-bind /bin /bin --ro-bind /usr/bin /usr/bin \
-        --ro-bind /etc/static /etc/static \
-        --ro-bind /etc/profiles /etc/profiles \
-        --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
-        --tmpfs "$home" \
-        --bind "$state" "$home/.local/share/opencode" \
-        --bind "$settings" "$home/.config/opencode" \
-        --ro-bind ${sandboxConfig} "$home/.config/opencode/opencode.json" \
-        --bind "$project" "$project" "''${protect[@]}" \
-        --ro-bind "$run" /run/bridge \
-        --setenv HOME "$home" --setenv USER "$(id -un)" \
-        --setenv PATH "$PATH" --setenv SHELL ${pkgs.bashInteractive}/bin/bash \
-        --setenv TERM "''${TERM:-xterm-256color}" \
-        --setenv COLORTERM "''${COLORTERM:-truecolor}" \
-        --setenv LANG "''${LANG:-C.UTF-8}" \
-        --setenv LOCALE_ARCHIVE "''${LOCALE_ARCHIVE:-}" \
-        --setenv GIT_OPTIONAL_LOCKS 0 \
-        --setenv HTTPS_PROXY http://127.0.0.1:3128 \
-        --chdir "$project" \
-        ${pkgs.bash}/bin/bash -c '
-          ${pkgs.socat}/bin/socat TCP-LISTEN:${toString port},bind=127.0.0.1,fork,reuseaddr \
-            UNIX-CONNECT:/run/bridge/llama.sock 2>/dev/null &
-          ${pkgs.socat}/bin/socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr \
-            UNIX-CONNECT:/run/bridge/search.sock 2>/dev/null &
-          "$@"
-        ' sandbox "''${OPENCODE_SANDBOX_EXEC:-${opencode}/bin/opencode}" "$@" || status=$?
-
-      for f in "''${absent[@]}"; do
-        if [ -e "$project/$f" ] || [ -L "$project/$f" ]; then
-          echo "opencode: WARNING: $f was created, check it before using this project" >&2
-        fi
-      done
+      "$real_opencode" "$@" || status=$?
       exit "$status"
     '';
   };
@@ -179,7 +129,7 @@ let
     model = "local/glimmer";
     update = "disable";
     share = "disabled";
-    # Works without an API key. Queries leave this machine, so each one asks below
+    # Works without an API key. Queries leave this machine.
     websearch.provider = "tinyfish";
 
     providers.local = {
@@ -236,52 +186,27 @@ let
       }
     ];
 
-    # Without these, edits and commands run unprompted. Last match wins.
-    permissions =
-      map
-        (action: {
-          inherit action;
-          resource = "*";
-          effect = "ask";
-        })
-        [
-          "edit"
-          "shell"
-          "webfetch"
-          "websearch"
-          "external_directory"
-        ];
-  };
-
-  # The sandbox is the protection there, so nothing asks. webfetch has no network
-  # to use, search does.
-  sandboxConfig = pkgs.writeText "opencode-sandbox.json" (
-    builtins.toJSON (
-      opencodeConfig
-      // {
-        permissions = [
-          {
-            action = "*";
-            resource = "*";
-            effect = "allow";
-          }
-          {
-            action = "webfetch";
-            resource = "*";
-            effect = "deny";
-          }
-        ];
+    # Full auto mode: no permission prompts. Edits, shell, webfetch,
+    # websearch and external directories all run unprompted, with the
+    # host user's full filesystem, process and network authority. The
+    # local-only provider policies above still apply.
+    permissions = [
+      {
+        action = "*";
+        resource = "*";
+        effect = "allow";
       }
-    )
-  );
+    ];
+  };
 in
 {
   home.packages = [
-    opencode-host
-    opencode-sandbox
+    opencode
   ];
 
-  # Started by hand: it takes nearly all of the VRAM.
+  # No Install.WantedBy: the opencode wrapper starts and stops this on
+  # demand, so it holds nearly all of the VRAM only while opencode runs
+  # (and unloads after 15 idle minutes if it is left running somehow).
   systemd.user.services.llama-server = {
     Unit.Description = "llama.cpp server (Muse Glimmer 1.5 30B)";
     Service = {

@@ -4,7 +4,6 @@
   environment.systemPackages = with pkgs; [
     adw-gtk3 # theming
     btop # system monitor
-    claude-code # ai agent
     darktable # raw editing
     ddcutil # brightness control
     dwt1-shell-color-scripts # shell eye candy

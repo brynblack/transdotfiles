@@ -49,14 +49,6 @@ in
         output_path = "${config.xdg.configHome}/fzf/noctalia";
       };
 
-      # Claude Code custom theme, selected in /theme as "Noctalia". Claude Code
-      # watches its themes dir and reloads on change, so no hook is needed;
-      # only the very first write needs a restart, as the dir won't exist yet.
-      claude = {
-        input_path = "${./templates/claude.json}";
-        output_path = "${config.home.sessionVariables.CLAUDE_CONFIG_DIR}/themes/noctalia.json";
-      };
-
       # OpenRGB "Default" profile: the Effects plugin's NoiseMap effect, in
       # the wallpaper's source colour. Built from the profile saved by the
       # GUI, so re-export it after changing the effect or devices there, and

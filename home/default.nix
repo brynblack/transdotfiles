@@ -23,7 +23,6 @@
   home = {
     stateVersion = "27.05";
     preferXdgDirectories = true;
-    sessionVariables.CLAUDE_CONFIG_DIR = "${config.xdg.configHome}/claude";
     pointerCursor = {
       enable = true;
       package = pkgs.capitaine-cursors;
