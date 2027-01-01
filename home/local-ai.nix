@@ -17,7 +17,7 @@
 
 let
   port = 8080;
-  contextSize = 65536;
+  contextSize = 131072;
   models = "${config.xdg.dataHome}/models/muse-glimmer-1.5";
 
   # Glimmer 1.5 vision needs build 13489 or later, nixpkgs has 13368. Drop this
@@ -79,8 +79,34 @@ let
       }
       trap cleanup EXIT
 
-      # --help/--version never talk to the server, so don't load the model.
-      if [[ $# -eq 1 && ( $1 == --help || $1 == -h || $1 == --version || $1 == -v ) ]]; then
+      # Only invocations that actually talk to the model need
+      # llama-server up first: the TUI (no subcommand), run, acp,
+      # serve, api, mini. Everything else -- session list, models,
+      # stats, --help, --version, ... -- is local and must not pay
+      # the model-load wait. First non-flag argument is the
+      # subcommand; skip values of flags that take one.
+      needs_server=1
+      prev_takes_value=0
+      for arg in "$@"; do
+        if [[ $prev_takes_value -eq 1 ]]; then
+          prev_takes_value=0
+          continue
+        fi
+        case $arg in
+          --help|-h|--version|-v)
+            needs_server=0
+            break ;;
+          --server|--session|-s|--log-level|--completions|--prompt|-p)
+            prev_takes_value=1 ;;
+          --*|-*) ;;
+          run|acp|serve|api|mini)
+            break ;;
+          *)
+            needs_server=0
+            break ;;
+        esac
+      done
+      if [[ $needs_server -eq 0 ]]; then
         exec "$real_opencode" "$@"
       fi
 
@@ -127,6 +153,17 @@ let
   opencodeConfig = {
     "$schema" = "https://opencode.ai/config.json";
     model = "local/glimmer";
+    # Compact at 80% of the window (buffer 20%), keeping 24k of recent
+    # context verbatim beside the summary. The buffer matters here: the
+    # summary's output allowance is min(limit.output, room left), so
+    # triggering earlier gives the summary more room than the 16k
+    # output cap that previously cut it off.
+    compaction = {
+      auto = true;
+      background = true;
+      keep = { tokens = 24000; };
+      buffer = "20%";
+    };
     update = "disable";
     share = "disabled";
     # Works without an API key. Queries leave this machine.
@@ -149,7 +186,7 @@ let
         };
         limit = {
           context = contextSize;
-          output = 16384;
+          output = 32768;
         };
         # Without a variant, llama-server's --reasoning-effort (high) applies
         variants =
@@ -238,7 +275,7 @@ in
         "--mmproj"
         "${models}/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
         "--no-mmproj-offload"
-        # Tuned to fit 16 GB: the q8_0 cache and small batches are what make
+        # Tuned to fit 16 GB: the q5_0 cache and small batches are what make
         # this context size fit next to the drafter
         "--fit"
         "off"
@@ -249,9 +286,9 @@ in
         "--flash-attn"
         "on"
         "--cache-type-k"
-        "q8_0"
+        "q5_0"
         "--cache-type-v"
-        "q8_0"
+        "q5_0"
         "--batch-size"
         1024
         "--ubatch-size"
